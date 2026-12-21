@@ -16,6 +16,7 @@ const SHAW_SETTINGS = {
     ttlSec: 180,
     maxAttempts: 3,
     optionCount: 6,
+    cooldownMs: 10 * 60 * 1000, // 验证失败冻结 10 分钟
   },
   trust: {
     newUserWindowMs: 24 * 60 * 60 * 1000, // 24小时内算新用户
@@ -42,7 +43,7 @@ const SHAW_SETTINGS = {
     hardScoreNormal: 5,
     softScoreNew: 1,
     softScoreNormal: 3,
-    cooldownMs: 30 * 60 * 1000,
+    cooldownMs: 2 * 60 * 60 * 1000, // 自动冻结 2 小时
   },
   mediaGroupFlushDelayMs: 2000,
 };
@@ -195,7 +196,27 @@ async function handlePrivateChatMessage(msg, env, ctx) {
     return;
   }
 
-  // 1. 转发消息硬拦截
+  // 1. 联系人名片硬拦截：Telegram Bot API 将这类消息放在 msg.contact 中。
+  // 不论联系人姓名或号码是什么，私聊收到名片即视为推广/引流风险，立即冻结 2 小时。
+  if (msg.contact) {
+    if (!isTrusted) {
+      await applyAutoCooldownIfAllowed(userId, now + SHAW_SETTINGS.antiSpam.cooldownMs, env);
+    }
+
+    await notifyAdminSpamIntercept(userId, msg, env, {
+      action: isTrusted ? "drop" : "cooldown",
+      score: 99,
+      reasons: ["contact:hard_block"],
+      detail: "私聊联系人名片触发硬拦截",
+    });
+    await shawTelegramCall(env, "sendMessage", {
+      chat_id: userId,
+      text: "⛔ 不接收联系人名片消息。请直接输入你要咨询的内容。",
+    });
+    return;
+  }
+
+  // 2. 转发消息硬拦截
   if (SHAW_SETTINGS.antiSpam.rejectForwardedPrivateMessages && isForwardedMessage(msg)) {
     if (!isTrusted) {
       await applyAutoCooldownIfAllowed(userId, now + SHAW_SETTINGS.antiSpam.cooldownMs, env);
@@ -379,7 +400,7 @@ async function handleCallbackQuery(query, env) {
 
   session.attempts += 1;
   if (session.attempts >= session.maxAttempts) {
-    await applyAutoCooldownIfAllowed(userId, now + SHAW_SETTINGS.antiSpam.cooldownMs, env);
+    await applyAutoCooldownIfAllowed(userId, now + SHAW_SETTINGS.verify.cooldownMs, env);
     await env.PM.delete(key);
 
     await shawTelegramCall(env, "answerCallbackQuery", { callback_query_id: query.id, text: "验证失败次数过多，请稍后再试", show_alert: true });
@@ -388,7 +409,7 @@ async function handleCallbackQuery(query, env) {
       await shawTelegramCall(env, "editMessageText", {
         chat_id: userId,
         message_id: query.message.message_id,
-        text: "❌ 验证失败次数过多，已进入冷却。请 30 分钟后再试。",
+        text: `❌ 验证失败次数过多，已进入冷却。请 ${SHAW_SETTINGS.verify.cooldownMs / (60 * 1000)} 分钟后再试。`,
       });
     }
     return;
@@ -572,8 +593,15 @@ function scoreSpamSignals(msg, isNewUser = false) {
   const text = (msg.text || msg.caption || "").trim();
   const normalized = normalizeText(text);
   const compact = compactForKeywordMatch(normalized);
+  const contactPhone = msg.contact?.phone_number || "";
+  const contactName = [msg.contact?.first_name, msg.contact?.last_name].filter(Boolean).join(" ");
 
   if (isForwardedMessage(msg)) { score += 4; reasons.push("forwarded:4"); }
+  if (msg.contact) { score += 2; reasons.push("contact:2"); }
+  if (contactPhone && /\d[\d\s()+-]{6,}/.test(contactPhone)) { score += 2; reasons.push("contact_phone:2"); }
+  if (contactName && /(群发|引流|广告|推广|接群|接私|搜索|海搜)/i.test(normalizeText(contactName))) {
+    score += 2; reasons.push("contact_name:2");
+  }
   if (msg.via_bot) { score += 2; reasons.push("via_bot:2"); }
 
   const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
@@ -588,8 +616,8 @@ function scoreSpamSignals(msg, isNewUser = false) {
 
   // 广告关键词正则匹配（已精简特定词，留给 AI 去判断复杂黑产）
   if (
-    /(群发|引流|广告|推广|全网覆盖|自动群发|兼职|返利|代发|私聊我|联系我|日入)/i.test(normalized) ||
-    /(群发|引流|广告|推广|全网覆盖|自动群发|兼职|返利|代发|私聊我|联系我|微信|weixin|vx|v信)/i.test(compact)
+    /(群发|引流|广告|推广|全网覆盖|自动群发|兼职|返利|代发|私聊我|联系我|日入|搜索|海搜)/i.test(normalized) ||
+    /(群发|引流|广告|推广|全网覆盖|自动群发|兼职|返利|代发|私聊我|联系我|微信|weixin|vx|v信|搜索|海搜)/i.test(compact)
   ) {
     score += 2;
     reasons.push("keyword:ad_contact:2");
@@ -621,6 +649,7 @@ async function notifyAdminSpamIntercept(userId, msg, env, verdict) {
       else if (r.includes("url") || r.includes("link") || r.includes("t.me")) simplifiedReasons.push("包含网址或链接");
       else if (r.includes("mention") || r.includes("phone")) simplifiedReasons.push("包含 @提及 或电话号码");
       else if (r.includes("keyword")) simplifiedReasons.push("包含广告关键词");
+      else if (r.startsWith("contact")) simplifiedReasons.push("包含联系人信息");
       else if (r.startsWith("new_user_")) simplifiedReasons.push("新用户受限媒体");
       else if (r === "workers_ai:spam") simplifiedReasons.push("AI识别为垃圾广告");
       else if (r.startsWith("repeat:text")) simplifiedReasons.push("重复刷屏");
