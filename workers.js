@@ -1663,6 +1663,16 @@ async function handleSupergroupThreadMessage(msg, env, ctx) {
   const groupId = Number(env.SUPERGROUP_ID);
   const parsed = parseCommand(msg.text);
 
+  // Telegram 原生“关闭/重新打开话题”会以服务消息送达；先同步 KV，再处理普通转发。
+  if (msg.forum_topic_closed) {
+    await setTopicClosedByThread(threadId, true, env);
+    return;
+  }
+  if (msg.forum_topic_reopened) {
+    await setTopicClosedByThread(threadId, false, env);
+    return;
+  }
+
   // 关闭话题后仍允许管理员在群内执行 /open，但普通回复和相册不得再转发给用户。
   const topic = await env.PM.get(SHAW_KV.topicByUser(userId), { type: "json" });
   if (topic?.threadId === threadId && topic.closed === true) {
