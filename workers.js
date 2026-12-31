@@ -463,6 +463,7 @@ async function handlePrivateChatMessage(msg, env, ctx) {
   // BUG-4：统一身份来源
   const userId = msg.from?.id ?? msg.chat?.id;
   const text = (msg.text || "").trim();
+  const parsed = parseCommand(text);
   const now = Date.now();
 
   // P0-5：profile 只读一次，后续全部透传
@@ -474,10 +475,14 @@ async function handlePrivateChatMessage(msg, env, ctx) {
     return;
   }
 
-  const parsed = parseCommand(text);
+  const topic = await getUserTopicIfExists(userId, env);
 
   if (parsed && parsed.cmd === "start") {
-    if (profile.verified) {
+    if (topic?.threadId) {
+      await invalidateUserTopic(userId, topic, env);
+      await resetUserVerification(userId, env);
+      await sendVerificationChallenge(userId, env);
+    } else if (profile.verified) {
       await sendPrivate(env, userId, "你已通过验证，可以直接发送消息。");
     } else {
       await sendVerificationChallenge(userId, env);
@@ -490,17 +495,12 @@ async function handlePrivateChatMessage(msg, env, ctx) {
     return;
   }
 
-  // P0-5：topic 只读一次，拦截通知与转发共用
-  const topic = await getUserTopicIfExists(userId, env);
-
   if (parsed) return; // 已验证用户的其他 / 命令不转发
 
   if (topic?.closed) {
-    await sendPrivate(env, userId, "🚫 当前对话已被管理员关闭。");
+    await sendPrivate(env, userId, "🚫 当前对话已被管理员关闭。发送 /start 可重新开启对话并验证。");
     return;
   }
-
-  // --- 硬拦截 1：联系人名片 ---
   if (msg.contact) {
     await handleSpamOutcome(
       userId,
@@ -2086,6 +2086,16 @@ async function withTopicCreateGuard(userId, env, work) {
   const fallback = await env.PM.get(SHAW_KV.topicByUser(userId), { type: "json" });
   if (fallback?.threadId) return fallback;
   throw new Error("话题创建繁忙，请稍后重试");
+}
+
+async function invalidateUserTopic(userId, topic, env) {
+  const userKey = SHAW_KV.topicByUser(userId);
+  const current = await env.PM.get(userKey, { type: "json" });
+  // 只删除仍指向这条失效话题的映射，避免并发创建的新话题被误删。
+  if (Number(current?.threadId) !== Number(topic?.threadId)) return false;
+  await env.PM.delete(userKey);
+  await env.PM.delete(SHAW_KV.userByThread(topic.threadId));
+  return true;
 }
 
 async function resetUserVerification(userId, env) {
