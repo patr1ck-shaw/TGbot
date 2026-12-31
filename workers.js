@@ -479,7 +479,7 @@ async function handlePrivateChatMessage(msg, env, ctx) {
 
   if (parsed && parsed.cmd === "start") {
     if (topic?.closed) {
-      await sendPrivate(env, userId, "🚫 当前话题仍处于管理员关闭状态。/start 不会新建或重开话题；如果管理员已删除旧话题，请发送一条普通消息，系统确认旧话题不存在后再重新验证。");
+      await sendPrivate(env, userId, "🚫 当前对话暂不可用，请稍后再试。");
     } else if (profile.verified) {
       await sendPrivate(env, userId, "你已通过验证，可以直接发送消息。");
     } else {
@@ -496,7 +496,7 @@ async function handlePrivateChatMessage(msg, env, ctx) {
   if (parsed) return; // 已验证用户的其他 / 命令不转发
 
   if (topic?.closed) {
-    await sendPrivate(env, userId, "🚫 当前对话已被管理员关闭。发送 /start 可重新开启对话并验证。");
+    await sendPrivate(env, userId, "🚫 当前对话暂不可用，请稍后再试。");
     return;
   }
   if (msg.contact) {
@@ -1273,7 +1273,7 @@ async function recreateTopicAndRefwd(msg, userId, env, forwarded, topic) {
   if (topic?.threadId) await env.PM.delete(SHAW_KV.userByThread(topic.threadId));
 
   await resetUserVerification(userId, env);
-  await sendPrivate(env, userId, "⚠️ 原会话话题已失效（可能被管理员删除），请重新验证后发送：/start");
+  await sendPrivate(env, userId, "⚠️ 当前对话暂不可用，请稍后再试。");
   return true;
 }
 
