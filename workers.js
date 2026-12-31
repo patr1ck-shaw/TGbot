@@ -22,6 +22,7 @@ const SHAW_KV = {
   mediaGroupPrefix: (direction, sourceChatId, groupId) => `shaw:mg:${direction}:${sourceChatId}:${groupId}:`,
   aiVerdict: (hash) => `shaw:ai:${hash}`,
   aiAlert: () => "shaw:ai:alert",
+  processedUpdate: (updateId) => `shaw:update:${updateId}`,
 };
 
 const SHAW_PREFIX = {
@@ -148,7 +149,7 @@ export default {
     // P1-1：立即回 200，把整条链路丢进 waitUntil。
     // 原实现同步 await（含 KV、AI、getChatMember、forwardMessage），
     // 一旦超时 Telegram 会重投同一 update，且没有去重 → 重复转发 + 重复扣额度。
-    ctx.waitUntil(processUpdate(update, env, ctx).catch((err) => {
+    ctx.waitUntil(processUpdateOnce(update, env, ctx).catch((err) => {
       console.error("processUpdate 未捕获异常:", safeErrorSummary(err));
     }));
 
@@ -156,32 +157,57 @@ export default {
   },
 };
 
+async function processUpdateOnce(update, env, ctx) {
+  const updateId = Number(update?.update_id);
+  if (!Number.isSafeInteger(updateId) || updateId < 0) {
+    return processUpdate(update, env, ctx);
+  }
+
+  const dedupeKey = SHAW_KV.processedUpdate(updateId);
+  try {
+    if (await env.PM.get(dedupeKey)) return;
+  } catch (err) {
+    console.error("Webhook update 去重读取失败，继续处理:", safeErrorSummary(err));
+    return processUpdate(update, env, ctx);
+  }
+
+  const completed = await processUpdate(update, env, ctx);
+  if (completed !== false) {
+    try {
+      await env.PM.put(dedupeKey, "1", { expirationTtl: 24 * 60 * 60 });
+    } catch (err) {
+      console.error("Webhook update 去重写入失败:", safeErrorSummary(err));
+    }
+  }
+}
+
 async function processUpdate(update, env, ctx) {
-  if (!update || typeof update !== "object") return;
+  if (!update || typeof update !== "object") return true;
 
   try {
     if (update.callback_query) {
       await handleCallbackQuery(update.callback_query, env);
-      return;
+      return true;
     }
 
     const msg = update.message || update.channel_post;
-    if (!msg) return;
+    if (!msg) return true;
 
     if (msg.chat?.type === "private") {
       await handlePrivateChatMessage(msg, env, ctx);
-      return;
+      return true;
     }
 
     const supergroupId = Number(env.SUPERGROUP_ID);
-    if (Number(msg.chat?.id) !== supergroupId) return;
+    if (Number(msg.chat?.id) !== supergroupId) return true;
 
     if (!msg.message_thread_id) {
       if (msg.text?.startsWith("/")) await handleSupergroupControlCommand(msg, env);
-      return;
+      return true;
     }
 
     await handleSupergroupThreadMessage(msg, env, ctx);
+    return true;
   } catch (err) {
     const errorText = safeErrorSummary(err);
     console.error("Unhandled error:", errorText);
@@ -193,6 +219,7 @@ async function processUpdate(update, env, ctx) {
       await sendPrivate(env, privateChatId, "⚠️ 处理失败，请稍后重试。");
     }
     await alertAdmin(env, `⚠️ <b>机器人内部异常</b>\n<code>${escapeHtml(errorText)}</code>`);
+    return false;
   }
 }
 
@@ -382,19 +409,18 @@ async function holdForManualReview(userId, msg, env, topic, reasonDetail = "AI �
   let threadId = topic?.threadId || null;
 
   if (!threadId) {
-    const title = buildTopicTitle(msg);
-    const newTopic = await shawTelegramCall(env, "createForumTopic", {
-      chat_id: Number(env.SUPERGROUP_ID),
-      name: title,
-    });
-    if (!newTopic.ok || !newTopic.result?.message_thread_id) {
+    try {
+      const ensuredTopic = await getOrCreateUserTopic(msg, userId, env);
+      threadId = ensuredTopic?.threadId || null;
+    } catch (err) {
+      console.error("人工审核话题创建失败:", safeErrorSummary(err));
       await sendPrivate(env, userId, "⚠️ AI 审核与话题暂存暂不可用，请稍后重试。");
       return false;
     }
-    threadId = newTopic.result.message_thread_id;
-    const record = { userId, threadId, title, closed: false, createdAt: Date.now() };
-    await env.PM.put(SHAW_KV.topicByUser(userId), JSON.stringify(record));
-    await env.PM.put(SHAW_KV.userByThread(threadId), String(userId));
+    if (!threadId) {
+      await sendPrivate(env, userId, "⚠️ AI 审核与话题暂存暂不可用，请稍后重试。");
+      return false;
+    }
   }
 
   const payload = {
@@ -516,10 +542,31 @@ async function handlePrivateChatMessage(msg, env, ctx) {
     return;
   }
 
-  // --- 限频（P0-2：单 key）---
-  // BUG-8：verifiedAt 缺失时原实现算成「老用户」，判定方向反了
+  // 验证通过后的 24 小时内只接受纯文字；所有媒体、贴纸、位置、投票等类型都直接拦截。
   const verifiedAt = Number(profile.verifiedAt || 0);
-  const isNewUser = !isTrusted && (!verifiedAt || now - verifiedAt < SHAW_SETTINGS.trust.newUserWindowMs);
+  const hasValidVerifiedAt = Number.isFinite(verifiedAt) && verifiedAt > 0 && verifiedAt <= now;
+  const isNewUser = !isTrusted && (!hasValidVerifiedAt || now - verifiedAt < SHAW_SETTINGS.trust.newUserWindowMs);
+  if (isNewUser && !isPureTextMessage(msg)) {
+    await handleSpamOutcome(
+      userId,
+      msg,
+      env,
+      topic,
+      profile,
+      isTrusted,
+      {
+        action: "drop",
+        score: 99,
+        reasons: ["new_user_non_text:hard_block"],
+        detail: "新用户仅允许发送纯文字消息",
+        userText: "⛔ 新用户暂时仅接收纯文字消息，请勿发送贴纸、图片、文件或其他类型消息。",
+      },
+      now
+    );
+    return;
+  }
+
+  // --- 限频（P0-2：单 key）---
   const limiterRules = isNewUser ? SHAW_SETTINGS.rateLimit.newcomer : SHAW_SETTINGS.rateLimit.normal;
 
   if (!(await consumeRateLimit(userId, limiterRules, env, now))) {
@@ -1064,6 +1111,7 @@ async function notifyAdminSpamIntercept(userId, env, verdict, topic) {
       else if (r.includes("mention") || r.includes("phone")) simplifiedReasons.push("包含 @提及 或电话号码");
       else if (r.includes("keyword")) simplifiedReasons.push("包含广告关键词");
       else if (r.startsWith("contact")) simplifiedReasons.push("包含联系人信息");
+      else if (r.startsWith("new_user_non_text")) simplifiedReasons.push("新用户仅允许纯文字");
       else if (r.startsWith("new_user_")) simplifiedReasons.push("新用户受限媒体");
       else if (r === "workers_ai:spam") simplifiedReasons.push("AI识别为垃圾广告");
       else if (r.startsWith("repeat:text")) simplifiedReasons.push("重复刷屏");
@@ -1086,6 +1134,23 @@ async function notifyAdminSpamIntercept(userId, env, verdict, topic) {
   } catch (e) {
     console.error("发送管理员拦截通知失败:", e?.message || e);
   }
+}
+
+function isPureTextMessage(msg) {
+  if (typeof msg?.text !== "string" || msg.text.trim().length === 0) return false;
+  const nonTextFields = [
+    "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker",
+    "contact", "location", "venue", "poll", "dice", "game", "invoice", "successful_payment",
+    "passport_data", "web_app_data", "checklist", "story", "new_chat_members", "left_chat_member",
+    "new_chat_title", "new_chat_photo", "delete_chat_photo", "group_chat_created",
+    "supergroup_chat_created", "channel_chat_created", "message_auto_delete_timer_changed",
+    "forum_topic_created", "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
+    "general_forum_topic_hidden", "general_forum_topic_unhidden", "video_chat_scheduled",
+    "video_chat_started", "video_chat_ended", "video_chat_participants_invited", "write_access_allowed",
+    "users_shared", "chat_shared", "gift", "unique_gift", "paid_media", "giveaway_created",
+    "giveaway", "giveaway_winners", "giveaway_completed", "boost_added", "refunded_payment",
+  ];
+  return nonTextFields.every((field) => msg[field] == null);
 }
 
 function isForwardedMessage(msg) {
@@ -1597,6 +1662,13 @@ async function handleSupergroupThreadMessage(msg, env, ctx) {
 
   const groupId = Number(env.SUPERGROUP_ID);
   const parsed = parseCommand(msg.text);
+
+  // 关闭话题后仍允许管理员在群内执行 /open，但普通回复和相册不得再转发给用户。
+  const topic = await env.PM.get(SHAW_KV.topicByUser(userId), { type: "json" });
+  if (topic?.threadId === threadId && topic.closed === true) {
+    const isAdminOpenCommand = parsed?.cmd === "open" && (await isGroupAdmin(env, groupId, msg.from?.id));
+    if (!isAdminOpenCommand) return;
+  }
 
   // P0-3：只有命令消息才需要打一次 getChatMember，
   // 原实现每条话题内消息都校验一次管理员。
