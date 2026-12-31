@@ -160,6 +160,7 @@ async function handlePrivateChatMessage(msg, env, ctx) {
 
   const profile = await getUserProfile(userId, env);
   const isTrusted = profile.trusted === true;
+  const isNewUser = !isTrusted && now - (profile.verifiedAt || now) < SHAW_SETTINGS.trust.newUserWindowMs;
   if (!isTrusted && profile.cooldownUntil && now < profile.cooldownUntil) {
     await shawTelegramCall(env, "sendMessage", {
       chat_id: userId,
@@ -235,8 +236,28 @@ async function handlePrivateChatMessage(msg, env, ctx) {
     return;
   }
 
+  // 新用户窗口内仅允许纯文字；任何其他 Telegram 消息类型（媒体、贴纸、位置、投票等）均不转发。
+  // 联系人名片和转发消息在上方已有更具体的硬拦截，继续沿用其专项提示与处理。
+  const hasOnlyText = typeof msg.text === "string" && msg.text.trim().length > 0 &&
+    !msg.photo && !msg.video && !msg.document && !msg.animation && !msg.audio &&
+    !msg.voice && !msg.video_note && !msg.sticker && !msg.contact && !msg.location &&
+    !msg.venue && !msg.poll && !msg.dice && !msg.game && !msg.invoice && !msg.successful_payment &&
+    !msg.passport_data && !msg.web_app_data && !msg.checklist && !msg.story;
+  if (isNewUser && !hasOnlyText) {
+    await notifyAdminSpamIntercept(userId, msg, env, {
+      action: "drop",
+      score: 99,
+      reasons: ["new_user_non_text:hard_block"],
+      detail: "新用户仅允许发送纯文字消息",
+    });
+    await shawTelegramCall(env, "sendMessage", {
+      chat_id: userId,
+      text: "⛔ 新用户暂时仅接收纯文字消息，请勿发送贴纸、图片、文件或其他类型消息。",
+    });
+    return;
+  }
+
   // 2. Rate Limit 限频检测
-  const isNewUser = !isTrusted && now - (profile.verifiedAt || now) < SHAW_SETTINGS.trust.newUserWindowMs;
   const limiterRules = isNewUser ? SHAW_SETTINGS.rateLimit.newcomer : SHAW_SETTINGS.rateLimit.normal;
   const allowed = await consumeRateLimit(userId, limiterRules, env, now);
   if (!allowed) {
@@ -622,11 +643,6 @@ function scoreSpamSignals(msg, isNewUser = false) {
     score += 2;
     reasons.push("keyword:ad_contact:2");
   }
-
-  // 以下新用户发媒体文件/图片的额外判定逻辑要保留
-  if (isNewUser && msg.document) { score += 2; reasons.push("new_user_document:2"); }
-  if (isNewUser && msg.video) { score += 1; reasons.push("new_user_video:1"); }
-  if (isNewUser && msg.photo?.length && !text) { score += 1; reasons.push("new_user_photo_without_caption:1"); }
 
   return { score, reasons };
 }
