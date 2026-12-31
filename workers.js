@@ -478,10 +478,8 @@ async function handlePrivateChatMessage(msg, env, ctx) {
   const topic = await getUserTopicIfExists(userId, env);
 
   if (parsed && parsed.cmd === "start") {
-    if (topic?.threadId) {
-      await invalidateUserTopic(userId, topic, env);
-      await resetUserVerification(userId, env);
-      await sendVerificationChallenge(userId, env);
+    if (topic?.closed) {
+      await sendPrivate(env, userId, "🚫 当前话题仍处于管理员关闭状态。/start 不会新建或重开话题；如果管理员已删除旧话题，请发送一条普通消息，系统确认旧话题不存在后再重新验证。");
     } else if (profile.verified) {
       await sendPrivate(env, userId, "你已通过验证，可以直接发送消息。");
     } else {
