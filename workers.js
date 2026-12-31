@@ -495,8 +495,34 @@ async function handlePrivateChatMessage(msg, env, ctx) {
 
   if (parsed) return; // 已验证用户的其他 / 命令不转发
 
+  // 关闭话题时，仍向原 thread 尝试转发以便区分“话题关闭”与“话题已删除”。
+  // Telegram 对已关闭的话题会拒绝转发；只有明确的 thread/topic not found 才允许失效恢复。
   if (topic?.closed) {
-    await sendPrivate(env, userId, "🚫 当前对话暂不可用，请稍后再试。");
+    const checked = await shawTelegramCall(env, "forwardMessage", {
+      chat_id: Number(env.SUPERGROUP_ID),
+      from_chat_id: userId,
+      message_id: msg.message_id,
+      message_thread_id: topic.threadId,
+    });
+    if (checked.ok) {
+      if (checked.result?.message_id) {
+        await shawTelegramCall(env, "deleteMessage", {
+          chat_id: Number(env.SUPERGROUP_ID),
+          message_id: checked.result.message_id,
+        });
+      }
+      await sendPrivate(env, userId, "🚫 当前对话暂不可用，请稍后再试。");
+      return;
+    }
+    const detail = String(checked.description || "").toLowerCase();
+    const topicMissing = checked.error_code === 400 && /(message )?(thread|topic) (id )?not found/.test(detail);
+    if (!topicMissing) {
+      await sendPrivate(env, userId, "🚫 当前对话暂不可用，请稍后再试。");
+      return;
+    }
+    await invalidateUserTopic(userId, topic, env);
+    await resetUserVerification(userId, env);
+    await sendPrivate(env, userId, "⚠️ 当前对话暂不可用，请稍后再试。");
     return;
   }
   if (msg.contact) {
